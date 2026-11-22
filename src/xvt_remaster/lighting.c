@@ -1,4 +1,5 @@
 #include "xvt_remaster/lighting.h"
+#include "aeron/asset/opt_model.h"
 #include "aeron/scene/world.h"
 #include "xvt/flight/object/laser.h"
 #include "xvt_remaster/config.h"
@@ -8,15 +9,15 @@
 
 /* FS b1 — mirrors cbuffer PbrLightFS (scene_pbr_lighting.hlsli). */
 typedef struct PbrLightFS {
-	float light_intensity;
-	float global_spec_mul;
+	/* Probe-grid key-light shadowing; XvT has no probe sets. */
+	float key_shadow_in_probes;
+	float key_probe_shadow;
 	float debug_isolate_term;
-	float light_wrap;
-	float xvt_flat;
+	float key_shadow_facing;
+	float _reserved_xvt;
 	float ssao_intensity;
 	float ssao_power;
-	float ssao_rt_w;
-	float ssao_rt_h;
+	float _reserved_ssao_rt[2];
 	float ssao_direct;
 	float spec_geom_adapt;
 	float _pad_tuning;
@@ -33,27 +34,40 @@ typedef struct PbrLightFS {
 	 * the classic sums plain Lambert per light). */
 	float extra_dir[3][4];
 	float extra_col[3][4];
-	/* Point-light evaluation: min distance, spec weight, diffuse wrap, cap. */
-	float point_params[4];
-	/* Detailed diffuse environment intensity and world-to-local basis. */
-	float environment_params[4];
-	float environment_right[4];
-	float environment_up[4];
-	float environment_forward[4];
+	/* Least diffuse light from the environment (rgb, 1 / luminance); zero
+	 * means no minimum. */
+	float ambient_minimum[4];
+	/* The environment moved to the scene lighting block (b2). */
+	float _reserved_environment[4][4];
 } PbrLightFS;
 
 typedef char XvtPbrSizeCheck[sizeof(PbrLightFS) == 368 ? 1 : -1];
 
-void XvtLighting_AddPoint(AeronScene3D* scene, const float position[3], const float color[3], float intensity,
-						  float minimum_range) {
+/* The radius of the sphere a point light shines from, as OpenXWA's. */
+#define XVT_POINT_LIGHT_SOURCE_RADIUS_M 0.25f
+
+void XvtLighting_AddPoint(AeronScene3D* scene, const float position[3], const float color[3],
+						  float intensity) {
 	const XvtPointLightSettings* p = &XvtRemasterConfig_Effective()->point_lights;
 	if (!p->enabled || !(intensity > 0) || !isfinite(intensity) || p->scale <= 0)
 		return;
-	/* XWA's 1% visibility window for the shared 0.5 / distance response. */
-	AeronSceneLight light = { .radius = fmaxf(minimum_range, intensity * 50) * p->range_scale };
+	/* The classic law lights a surface by 0.5 * c / d, as a directional light
+	 * of brightness 0.5 * c / d would. Such a light gives an illuminance of
+	 * G times its brightness (lighting.classic_illuminance), and a point
+	 * light I / d^2: equal at the match distance D (world units) when
+	 * I = 0.5 * c * D * G, brighter closer and dimmer farther. */
+	const float scale = 0.5f * p->match_distance_m * AERON_OPT_UNITS_PER_METER *
+						XvtRemasterConfig_Effective()->lighting.classic_illuminance * p->scale;
+	AeronSceneLight light = { .source_radius = XVT_POINT_LIGHT_SOURCE_RADIUS_M * AERON_OPT_UNITS_PER_METER };
 	memcpy(light.pos, position, sizeof light.pos);
-	for (int c = 0; c < 3; ++c)
-		light.color[c] = color[c] * intensity * p->scale;
+	float peak = 0;
+	for (int c = 0; c < 3; ++c) {
+		light.color[c] = color[c] * intensity * scale;
+		peak = fmaxf(peak, light.color[c]);
+	}
+	/* The light ends where its illuminance falls under the cutoff; the
+	 * flight's exposure is 1. */
+	light.radius = sqrtf(peak / AERON_SCENE_LIGHT_CUTOFF) * p->range_scale;
 	if (!(light.radius > 0) || !isfinite(light.radius))
 		return;
 	for (int c = 0; c < 3; ++c)
@@ -148,9 +162,6 @@ static void Shadows(AeronScene3D* scene, const XvtRenderSnapshot* s) {
 										  .max_distance = p->max_distance,
 										  .split_lambda = p->split_lambda,
 										  .explicit_splits = p->explicit_splits,
-										  .filter_quality = p->filter_quality,
-										  .filter_radius = p->filter_radius,
-										  .contact_hardening = p->contact_hardening,
 										  .light_angular_radius_degrees = p->light_angular_radius_degrees,
 										  .max_filter_radius = p->max_filter_radius,
 										  .pcss_min_filter_radius = p->pcss_min_filter_radius,
@@ -184,10 +195,7 @@ int XvtLighting_Begin(AeronScene3D* scene, const XvtRenderSnapshot* s) {
 	const XvtPointLightSettings* p = &XvtRemasterConfig_Effective()->point_lights;
 	Shadows(scene, s);
 	if (!AeronScene_SetClusteredLights(
-			scene, &(AeronSceneClusteredLightDesc) { .enabled = p->enabled && p->clustered,
-													 .depth_slices = (uint32_t)p->cluster_depth_slices,
-													 .min_distance = p->min_distance,
-													 .contribution_cap = p->contrib_cap,
+			scene, &(AeronSceneClusteredLightDesc) { .depth_slices = (uint32_t)p->cluster_depth_slices,
 													 .debug_view = p->cluster_debug }))
 		return 0;
 	if (!p->enabled)
@@ -196,18 +204,17 @@ int XvtLighting_Begin(AeronScene3D* scene, const XvtRenderSnapshot* s) {
 		const XvtSnapObject* o = &s->objects[i];
 		if (o->slot_class == XVT_SLOT_STATIC)
 			continue;
-		float intensity = 0, color[3] = { 1, 1, 1 }, minimum_range = 1024, position[3];
+		float intensity = 0, color[3] = { 1, 1, 1 }, position[3];
 		if (o->genus == CRAFT_GENUS_EXPLOSION) {
 			intensity = ExplosionIntensity(o);
 			/* OpenTIE's sRGB explosion color (0.9, 0.5, 0.2), converted to linear. */
 			color[0] = .7874123f;
 			color[1] = .2140411f;
 			color[2] = .03310477f;
-			minimum_range = 0;
 		} else if (o->genus == CRAFT_GENUS_PLAYER_PROJECTILE || o->genus == CRAFT_GENUS_OTHER_PROJECTILE)
 			intensity = ProjectileLight(o->object_type, color);
 		AeronWorld_LocalI32(s->camera.world_pos, o->world_pos, position);
-		XvtLighting_AddPoint(scene, position, color, intensity, minimum_range);
+		XvtLighting_AddPoint(scene, position, color, intensity);
 	}
 	return 1;
 }
@@ -217,22 +224,11 @@ void XvtRemasterShip_SetEnvironment(AeronScene3D* scene, const XvtSnapLighting* 
 	const XvtLightingSettings* settings = &XvtRemasterConfig_Effective()->lighting;
 	PbrLightFS env = { 0 };
 	const XvtRenderSettings* config = XvtRemasterConfig_Effective();
-	int width, height;
-	AeronScene_RenderDims(scene, &width, &height);
 	env.ssao_intensity = config->scene.ssao.ssao_quality ? config->scene.ssao.ssao_intensity : 0;
 	env.ssao_power = config->scene.ssao.ssao_power;
 	env.ssao_direct = config->scene.ssao.ssao_direct;
-	env.ssao_rt_w = (float)width;
-	env.ssao_rt_h = (float)height;
-	env.point_params[0] = config->point_lights.min_distance;
-	env.point_params[1] = config->point_lights.spec_weight;
-	env.point_params[2] = config->point_lights.diffuse_wrap;
-	env.point_params[3] = config->point_lights.contrib_cap;
 	AeronScene_SetPbrDebugViews(scene, !settings->spec_geom_adapt);
-	AeronScene_SetPbrEnvironmentMap(scene, NULL, NULL);
-	env.light_intensity = settings->intensity;
-	env.global_spec_mul = settings->spec_mul;
-	env.light_wrap = settings->wrap;
+	AeronScene_SetPbrEnvironment(scene, NULL);
 	env.spec_geom_adapt = settings->spec_geom_adapt;
 	if (position)
 		memcpy(env.camera_pos_world, position, sizeof env.camera_pos_world);
@@ -245,7 +241,8 @@ void XvtRemasterShip_SetEnvironment(AeronScene3D* scene, const XvtSnapLighting* 
 											   eye_camera->rows[i * 3 + 1] * direction[1] +
 											   eye_camera->rows[i * 3 + 2] * direction[2])
 											: direction[i];
-		env.sun_color[i] = light->directional_enabled ? 1 : 0;
+		/* The game's sun has no brightness of its own: brightness 1. */
+		env.sun_color[i] = light->directional_enabled ? settings->classic_illuminance : 0;
 		env.amb_pos_x[i] = env.amb_neg_x[i] = env.amb_pos_y[i] = env.amb_neg_y[i] = env.amb_pos_z[i] =
 			env.amb_neg_z[i] = settings->ambient[i];
 	}
@@ -258,10 +255,14 @@ void XvtRemasterShip_SetEnvironment(AeronScene3D* scene, const XvtSnapLighting* 
 	XvtHyperLighting hyper;
 	if (!eye_camera && XvtHyperspace_Lighting(scene, &hyper)) {
 		memcpy(env.directional_dir, hyper.direction, sizeof hyper.direction);
-		memcpy(env.sun_color, hyper.color, sizeof hyper.color);
-		env.environment_params[0] = config->hyperspace.mesh_ambient_strength;
-		env.environment_right[0] = env.environment_up[2] = env.environment_forward[1] = 1;
-		AeronScene_SetPbrEnvironmentMap(scene, hyper.texture, hyper.sampler);
+		for (int i = 0; i < 3; ++i)
+			env.sun_color[i] = hyper.color[i] * settings->classic_illuminance;
+		/* Rows are the cube's right, up and forward axes in world space. */
+		AeronScene_SetPbrEnvironment(
+			scene, &(AeronScenePbrEnvironment) { .diffuse = hyper.texture,
+												 .sampler = hyper.sampler,
+												 .diffuse_strength = config->hyperspace.mesh_ambient_strength,
+												 .world_to_local = { 1, 0, 0, 0, 0, 1, 0, 1, 0 } });
 	}
 	AeronScene_SetFrameUniformData(scene, AERON_SHADER_STAGE_FRAGMENT, 1, &env, sizeof env);
 }
