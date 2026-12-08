@@ -4,6 +4,7 @@
 #include "xvt/flight/flight_input.h"
 #include "xvt/flight/object/object.h"
 #include "xvt/flight/player/player.h"
+#include "xvt_runtime/runtime/flight_diag.h"
 #include "xvt_runtime/runtime/flight_wire.h"
 #include "xvt_runtime/timing/flight_integration.h"
 #include "xvt_runtime/timing/flight_timing.h"
@@ -261,20 +262,27 @@ int XvtPlayerTiming_Decode(const XvtPlayerTimingWire* record, int apply) {
 	if (player >= XVT_FLIGHT_PLAYERS || record->valid > 1 || XvtWire_Get16(record->reserved) ||
 		record->lock_mode > XVT_LOCK_HALF_TARGET_LOSS || record->lock_half > 1 || record->control_valid > 1 ||
 		(XvtWire_Get32(record->control_mode) & ~XVT_CONTROL_MASK) || XvtWire_Get16(record->reserved_tail))
-		return 0;
+		return XvtFlightDiag_Reject(
+			"player timing, player %u: valid %u, lock mode %u, lock half %u, "
+			"control valid %u, control mode %#x, reserved %u and %u",
+			player, (unsigned)record->valid, (unsigned)record->lock_mode, (unsigned)record->lock_half,
+			(unsigned)record->control_valid, (unsigned)XvtWire_Get32(record->control_mode),
+			(unsigned)XvtWire_Get16(record->reserved), (unsigned)XvtWire_Get16(record->reserved_tail));
 	if (!record->valid) {
 		XvtPlayerTimingWire empty = { 0 };
 		empty.player = player;
 		if (memcmp(record, &empty, sizeof empty))
-			return 0;
+			return XvtFlightDiag_Reject("player timing, player %u: an invalid row is not empty", player);
 	}
 	if (record->valid && slot >= (unsigned)g_regionMainObjectSlotEnd)
-		return 0;
+		return XvtFlightDiag_Reject("player timing, player %u: object slot %u of %d", player, slot,
+									g_regionMainObjectSlotEnd);
 	for (unsigned i = 0; i < XVT_STATE_PLAYER_CHANNELS; ++i) {
 		int64_t remainder = (int64_t)XvtWire_Get64(record->remainder[i]);
 		if (record->direction[i] < -1 || record->direction[i] > 1 ||
 			remainder <= -SIMULATION_TICKS_PER_SECOND || remainder >= SIMULATION_TICKS_PER_SECOND)
-			return 0;
+			return XvtFlightDiag_Reject("player timing, player %u: channel %u direction %d, remainder %lld",
+										player, i, (int)record->direction[i], (long long)remainder);
 	}
 	if (!apply)
 		return 1;

@@ -155,6 +155,7 @@ int XvtResync_BeginSend(int player, uint8_t* world, int size) {
 	XvtFlightNetwork_Broadcast((unsigned*)&g_flightNetScratchPacket, 8);
 	size_t prefix;
 	if (!XvtFlightCheckpoint_Validate(world, size, &prefix, &g_resync.completed_tick)) {
+		XvtFlightDiag_LogReject("world state to send");
 		Aeron_LogWarn("xvt.network", "world state for dpid %d is not a valid checkpoint (%d bytes)", player,
 					  size);
 		XvtResync_EndSend(0);
@@ -170,6 +171,7 @@ int XvtResync_BeginSend(int player, uint8_t* world, int size) {
 	g_resync.world = g_resync.pinned;
 	g_resync.epoch = (unsigned)g_resync.completed_tick;
 	if (!XvtSnapshot_ChecksumImage(world, size, g_resync.checksums, g_resync.lengths)) {
+		XvtFlightDiag_LogReject("world state to send");
 		Aeron_LogWarn("xvt.network", "cannot checksum the world state for dpid %d", player);
 		XvtResync_EndSend(0);
 		return 0;
@@ -697,11 +699,13 @@ static int XvtResync_FullApply(const uint8_t* bytes, unsigned size) {
 	if (!XvtSnapshot_ChecksumImage(g_worldStateDupBuffer, g_receive.size, checksums, lengths) ||
 		memcmp(checksums, g_receive.checksums, sizeof checksums) ||
 		memcmp(lengths, g_receive.lengths, sizeof lengths)) {
+		XvtFlightDiag_LogReject("received world state");
 		Aeron_LogWarn("xvt.network", "received world state does not match the host's checksum table");
 		g_receive.restart_pending = 1;
 		return 1;
 	}
 	if (!XvtSnapshot_Decode(g_worldStateDupBuffer, g_receive.size)) {
+		XvtFlightDiag_LogReject("received world state");
 		Aeron_LogWarn("xvt.network", "received world state cannot be decoded");
 		g_receive.restart_pending = 1;
 		return 1;

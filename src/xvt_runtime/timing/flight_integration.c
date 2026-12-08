@@ -4,6 +4,7 @@
 #include "xvt/flight/object/laser.h"
 #include "xvt/flight/object/object.h"
 #include "xvt/math/trig2.h"
+#include "xvt_runtime/runtime/flight_diag.h"
 #include "xvt_runtime/runtime/flight_wire.h"
 #include "xvt_runtime/timing/reference_motion.h"
 #include <limits.h>
@@ -207,12 +208,12 @@ void XvtFlightIntegration_Encode(unsigned slot, XvtIntegrationWire* out) {
 int XvtFlightIntegration_Decode(const XvtIntegrationWire* record, int apply) {
 	unsigned slot = XvtWire_Get16(record->slot);
 	if (slot >= g_count)
-		return 0;
+		return XvtFlightDiag_Reject("integration, slot %u of %zu", slot, g_count);
 	if (!record->type) {
 		XvtIntegrationWire empty = { 0 };
 		XvtWire_Set16(empty.slot, slot);
 		if (memcmp(record, &empty, sizeof empty))
-			return 0;
+			return XvtFlightDiag_Reject("integration, slot %u: a row without a type is not empty", slot);
 	}
 	Integration state = { 0 };
 	state.signature = XvtWire_Get16(record->signature);
@@ -221,25 +222,31 @@ int XvtFlightIntegration_Decode(const XvtIntegrationWire* record, int apply) {
 	state.carried = XvtWire_Get16(record->carried_slot);
 	state.target = XvtWire_Get16(record->target_slot);
 	state.target_signature = XvtWire_Get16(record->target_signature);
-	if ((state.carried != UINT16_MAX && state.carried >= g_count) ||
-		(state.target != UINT16_MAX && state.target >= g_count))
-		return 0;
+	/* The homing target mirrors WarheadGuidanceState.targetObjIdx. It can hold an object slot, UINT16_MAX
+	   or a mission-point reference at or above 0x8000, which a craft flying to a waypoint passes on to
+	   the bolts it fires. It is compared, never used as an index, so every value is accepted. */
+	if (state.carried != UINT16_MAX && state.carried >= g_count)
+		return XvtFlightDiag_Reject("integration, slot %u (type %#x): carried slot %u of %zu", slot,
+									(unsigned)state.type, (unsigned)state.carried, g_count);
 	const int64_t position_divisor = (int64_t)SIMULATION_TICKS_PER_SECOND * XVT_Q15_SCALE;
 	for (unsigned axis = 0; axis < XVT_STATE_POSITION_AXES; ++axis) {
 		state.position[axis] = (int64_t)XvtWire_Get64(record->position[axis]);
 		if (state.position[axis] <= -position_divisor || state.position[axis] >= position_divisor)
-			return 0;
+			return XvtFlightDiag_Reject("integration, slot %u (type %#x): position axis %u remainder %lld",
+										slot, (unsigned)state.type, axis, (long long)state.position[axis]);
 	}
 	for (unsigned channel = 0; channel < XVT_INTEGRATE_COUNT; ++channel) {
 		state.remainder[channel] = (int64_t)XvtWire_Get64(record->remainder[channel]);
 		state.direction[channel] = record->direction[channel];
 		if (state.direction[channel] < -1 || state.direction[channel] > 1)
-			return 0;
+			return XvtFlightDiag_Reject("integration, slot %u (type %#x): channel %u direction %d", slot,
+										(unsigned)state.type, channel, (int)state.direction[channel]);
 		int64_t divisor = channel >= XVT_INTEGRATE_ROLL
 							  ? (int64_t)SIMULATION_TICKS_PER_SECOND * XVT_Q16_SCALE * XVT_Q16_SCALE
 							  : (int64_t)INT32_MAX + 1;
 		if (state.remainder[channel] <= -divisor || state.remainder[channel] >= divisor)
-			return 0;
+			return XvtFlightDiag_Reject("integration, slot %u (type %#x): channel %u remainder %lld", slot,
+										(unsigned)state.type, channel, (long long)state.remainder[channel]);
 	}
 	if (apply)
 		g_entries[slot] = state;

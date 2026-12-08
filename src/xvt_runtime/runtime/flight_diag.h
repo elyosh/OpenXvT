@@ -51,6 +51,16 @@ void XvtFlightDiag_PlayerRemoved(int slot);
 void XvtFlightDiag_LogStart(void);
 void XvtFlightDiag_LogEnd(int phase);
 
+/* Why a world-state image was refused. A validator returns XvtFlightDiag_Reject(...), which is always 0.
+ * The first reason after XvtFlightDiag_BeginValidation is kept until XvtFlightDiag_LogReject reports it;
+ * LogReject says nothing when no validator refused the image. */
+void XvtFlightDiag_BeginValidation(void);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+int XvtFlightDiag_Reject(const char* format, ...);
+void XvtFlightDiag_LogReject(const char* image);
+
 #ifdef __cplusplus
 }
 #endif

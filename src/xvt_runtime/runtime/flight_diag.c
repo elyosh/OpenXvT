@@ -5,6 +5,7 @@
 #include "xvt_runtime/runtime/flight_network.h"
 #include "xvt_runtime/runtime/resync_task.h"
 #include "xvt_runtime/timing/flight_timing.h"
+#include <stdarg.h>
 #include <stdio.h>
 
 static const char* const k_reason_names[XVT_FLIGHT_END_COUNT] = {
@@ -81,6 +82,27 @@ void XvtFlightDiag_NoteEnd(XvtFlightEndReason reason, int detail) {
 		Aeron_LogInfo("xvt.flight", "flight ending, additional cause: %s (detail %d)", k_reason_names[reason],
 					  detail);
 	}
+}
+
+static char g_reject[160];
+
+void XvtFlightDiag_BeginValidation(void) { g_reject[0] = '\0'; }
+
+int XvtFlightDiag_Reject(const char* format, ...) {
+	if (!g_reject[0]) {
+		va_list arguments;
+		va_start(arguments, format);
+		vsnprintf(g_reject, sizeof g_reject, format, arguments);
+		va_end(arguments);
+	}
+	return 0;
+}
+
+void XvtFlightDiag_LogReject(const char* image) {
+	if (g_reject[0])
+		Aeron_LogWarn("xvt.network", "%s rejected at tick %d, confirmed %d: %s", image, g_gameTime,
+					  g_serverTickTime, g_reject);
+	g_reject[0] = '\0';
 }
 
 void XvtFlightDiag_CountDrop(XvtFlightDrop kind, int sender) {

@@ -1,6 +1,7 @@
 #include "xvt_runtime/timing/reference_motion.h"
 #include "xvt/flight/flight.h"
 #include "xvt/flight/object/object.h"
+#include "xvt_runtime/runtime/flight_diag.h"
 #include "xvt_runtime/runtime/flight_wire.h"
 #include "xvt_runtime/timing/flight_timing.h"
 #include <limits.h>
@@ -146,12 +147,13 @@ int XvtReferenceMotion_Decode(const XvtReferenceMotionWire* record, int apply) {
 	unsigned slot = XvtWire_Get16(record->slot);
 	if (slot >= g_count || record->flags & ~(XVT_MOTION_VALID | XVT_MOTION_CURRENT_VALID) ||
 		XvtWire_Get16(record->reserved))
-		return 0;
+		return XvtFlightDiag_Reject("reference motion, slot %u of %zu: flags %#x, reserved %u", slot, g_count,
+									(unsigned)record->flags, (unsigned)XvtWire_Get16(record->reserved));
 	if (!record->type) {
 		XvtReferenceMotionWire empty = { 0 };
 		XvtWire_Set16(empty.slot, slot);
 		if (memcmp(record, &empty, sizeof empty))
-			return 0;
+			return XvtFlightDiag_Reject("reference motion, slot %u: a row without a type is not empty", slot);
 	}
 	Motion motion = { 0 };
 	motion.signature = XvtWire_Get16(record->signature);

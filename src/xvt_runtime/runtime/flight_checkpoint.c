@@ -4,6 +4,7 @@
 #include "xvt/flight/flight.h"
 #include "xvt/flight/player/player.h"
 #include "xvt/net/flight_net.h"
+#include "xvt_runtime/runtime/flight_diag.h"
 #include "xvt_runtime/runtime/flight_network.h"
 #include "xvt_runtime/runtime/flight_wire.h"
 #include "xvt_runtime/timing/flight_integration.h"
@@ -122,9 +123,12 @@ void XvtFlightCheckpoint_RestorePlayer(unsigned player) {
 static int XvtFlightCheckpoint_ValidateMotion(const XvtObjectIdentityWire* identity,
 											  const XvtObjectMotionWire* motion) {
 	unsigned slot = XvtWire_Get16(identity->slot);
-	return XvtFlightCheckpoint_Shared(slot) && XvtWire_Get16(motion->reference.slot) == slot &&
-		   XvtWire_Get16(motion->integration.slot) == slot &&
-		   XvtReferenceMotion_Decode(&motion->reference, 0) &&
+	if (!XvtFlightCheckpoint_Shared(slot) || XvtWire_Get16(motion->reference.slot) != slot ||
+		XvtWire_Get16(motion->integration.slot) != slot)
+		return XvtFlightDiag_Reject("paired motion: object slot %u, reference slot %u, integration slot %u",
+									slot, (unsigned)XvtWire_Get16(motion->reference.slot),
+									(unsigned)XvtWire_Get16(motion->integration.slot));
+	return XvtReferenceMotion_Decode(&motion->reference, 0) &&
 		   XvtFlightIntegration_Decode(&motion->integration, 0);
 }
 
@@ -132,19 +136,29 @@ static int XvtFlightCheckpoint_ValidatePaired(const XvtPairedMotionWire* record)
 	if (record->player >= XVT_FLIGHT_PLAYERS ||
 		(record->validity & ~(XVT_PAIRED_OWNER_VALID | XVT_PAIRED_CARRIED_VALID)) ||
 		record->validity == XVT_PAIRED_CARRIED_VALID || XvtWire_Get16(record->reserved))
-		return 0;
+		return XvtFlightDiag_Reject("paired motion, player %u: validity %#x, reserved %u",
+									(unsigned)record->player, (unsigned)record->validity,
+									(unsigned)XvtWire_Get16(record->reserved));
 	if (!record->validity) {
 		XvtPairedMotionWire empty = { 0 };
 		empty.player = record->player;
-		return !memcmp(record, &empty, sizeof empty);
+		if (memcmp(record, &empty, sizeof empty))
+			return XvtFlightDiag_Reject("paired motion, player %u: an invalid row is not empty",
+										(unsigned)record->player);
+		return 1;
 	}
-	if (!XvtFlightWire_ValidTick(XvtWire_Get32(record->saved_tick)) ||
-		!XvtFlightCheckpoint_ValidateMotion(&record->owner_id, &record->owner))
+	if (!XvtFlightWire_ValidTick(XvtWire_Get32(record->saved_tick)))
+		return XvtFlightDiag_Reject("paired motion, player %u: saved tick %u", (unsigned)record->player,
+									(unsigned)XvtWire_Get32(record->saved_tick));
+	if (!XvtFlightCheckpoint_ValidateMotion(&record->owner_id, &record->owner))
 		return 0;
 	if (record->validity & XVT_PAIRED_CARRIED_VALID)
 		return XvtFlightCheckpoint_ValidateMotion(&record->carried_id, &record->carried);
-	return XvtWire_IsZero(&record->carried_id, sizeof record->carried_id) &&
-		   XvtWire_IsZero(&record->carried, sizeof record->carried);
+	if (!XvtWire_IsZero(&record->carried_id, sizeof record->carried_id) ||
+		!XvtWire_IsZero(&record->carried, sizeof record->carried))
+		return XvtFlightDiag_Reject("paired motion, player %u: the unused carried row is not empty",
+									(unsigned)record->player);
+	return 1;
 }
 
 size_t XvtFlightCheckpoint_Append(uint8_t* image, size_t prefix) {
@@ -200,13 +214,18 @@ size_t XvtFlightCheckpoint_Append(uint8_t* image, size_t prefix) {
 
 int XvtFlightCheckpoint_Read(const uint8_t* image, size_t size, XvtFlightCheckpointView* view) {
 	if (size < sizeof(XvtStateFooter))
-		return 0;
+		return XvtFlightDiag_Reject("image of %zu bytes is shorter than the timing footer", size);
 	XvtStateFooter footer;
 	memcpy(&footer, image + size - sizeof footer, sizeof footer);
 	if (XvtWire_Get32(footer.magic) != XVT_STATE_MAGIC || XvtWire_Get16(footer.schema) != XVT_STATE_SCHEMA ||
 		XvtWire_Get16(footer.profile) != XVT_WIRE_PROFILE_NETWORK_125 ||
 		XvtWire_Get32(footer.cookie) != XvtFlightNetwork_Cookie())
-		return 0;
+		return XvtFlightDiag_Reject(
+			"timing footer: magic %#x, schema %u, profile %u, cookie %#x, expected "
+			"schema %u and cookie %#x",
+			(unsigned)XvtWire_Get32(footer.magic), (unsigned)XvtWire_Get16(footer.schema),
+			(unsigned)XvtWire_Get16(footer.profile), (unsigned)XvtWire_Get32(footer.cookie),
+			(unsigned)XVT_STATE_SCHEMA, (unsigned)XvtFlightNetwork_Cookie());
 	view->tick = (int)XvtWire_Get32(footer.completed_tick);
 	view->prefix = XvtWire_Get32(footer.world_bytes);
 	size_t length = XvtWire_Get32(footer.timing_bytes);
@@ -214,10 +233,14 @@ int XvtFlightCheckpoint_Read(const uint8_t* image, size_t size, XvtFlightCheckpo
 				   sizeof g_paired + sizeof g_membership;
 	if (view->tick < 0 || view->tick % XVT_NETWORK_STEP_TICKS || view->prefix > size - sizeof footer ||
 		length != size - sizeof footer - view->prefix || length < fixed)
-		return 0;
+		return XvtFlightDiag_Reject("timing footer: tick %d, %zu world bytes and %zu timing bytes in an "
+									"image of %zu bytes",
+									view->tick, view->prefix, length, size);
 	const uint8_t* start = image + view->prefix;
 	if (XvtWire_Get32(footer.timing_crc) != XvtFlightWire_Crc32c(start, length))
-		return 0;
+		return XvtFlightDiag_Reject("timing CRC %#x, footer says %#x",
+									(unsigned)XvtFlightWire_Crc32c(start, length),
+									(unsigned)XvtWire_Get32(footer.timing_crc));
 	XvtStateHeader header;
 	memcpy(&header, start, sizeof header);
 	unsigned expected = 0;
@@ -228,7 +251,11 @@ int XvtFlightCheckpoint_Read(const uint8_t* image, size_t size, XvtFlightCheckpo
 		XvtWire_Get16(header.player_count) != XVT_FLIGHT_PLAYERS || view->objects != expected ||
 		XvtWire_Get16(header.integration_count) != expected ||
 		length != fixed + expected * sizeof(XvtObjectMotionWire))
-		return 0;
+		return XvtFlightDiag_Reject("timing header: schema %u, %u players, %u reference rows, %u integration "
+									"rows and %zu bytes, expected %u rows",
+									(unsigned)XvtWire_Get16(header.schema),
+									(unsigned)XvtWire_Get16(header.player_count), view->objects,
+									(unsigned)XvtWire_Get16(header.integration_count), length, expected);
 	view->reference = start + sizeof header;
 	view->integration = view->reference + expected * sizeof(XvtReferenceMotionWire);
 	view->players = view->integration + expected * sizeof(XvtIntegrationWire);
@@ -243,8 +270,11 @@ int XvtFlightCheckpoint_Read(const uint8_t* image, size_t size, XvtFlightCheckpo
 		memcpy(&reference, view->reference + row * sizeof reference, sizeof reference);
 		memcpy(&integration, view->integration + row * sizeof integration, sizeof integration);
 		++row;
-		if (XvtWire_Get16(reference.slot) != slot || XvtWire_Get16(integration.slot) != slot ||
-			!XvtReferenceMotion_Decode(&reference, 0) || !XvtFlightIntegration_Decode(&integration, 0))
+		if (XvtWire_Get16(reference.slot) != slot || XvtWire_Get16(integration.slot) != slot)
+			return XvtFlightDiag_Reject(
+				"timing row for object slot %u: reference slot %u, integration slot %u", slot,
+				(unsigned)XvtWire_Get16(reference.slot), (unsigned)XvtWire_Get16(integration.slot));
+		if (!XvtReferenceMotion_Decode(&reference, 0) || !XvtFlightIntegration_Decode(&integration, 0))
 			return 0;
 	}
 	for (unsigned player = 0; player < XVT_FLIGHT_PLAYERS; ++player) {
@@ -252,17 +282,25 @@ int XvtFlightCheckpoint_Read(const uint8_t* image, size_t size, XvtFlightCheckpo
 		XvtPairedMotionWire paired;
 		memcpy(&record, view->players + player * sizeof record, sizeof record);
 		memcpy(&paired, view->paired + player * sizeof paired, sizeof paired);
-		if (record.player != player || paired.player != player || !XvtPlayerTiming_Decode(&record, 0) ||
-			!XvtFlightCheckpoint_ValidatePaired(&paired))
+		if (record.player != player || paired.player != player)
+			return XvtFlightDiag_Reject("timing rows for player %u: player timing names %u, paired motion %u",
+										player, (unsigned)record.player, (unsigned)paired.player);
+		if (!XvtPlayerTiming_Decode(&record, 0) || !XvtFlightCheckpoint_ValidatePaired(&paired))
 			return 0;
 	}
-	return view->membership.initial == g_membership.initial &&
-		   !(view->membership.confirmed & ~view->membership.initial) &&
-		   !XvtWire_Get16(view->membership.reserved);
+	if (view->membership.initial != g_membership.initial ||
+		(view->membership.confirmed & ~view->membership.initial) || XvtWire_Get16(view->membership.reserved))
+		return XvtFlightDiag_Reject("membership: initial %02x, confirmed %02x, reserved %u, expected initial "
+									"%02x",
+									(unsigned)view->membership.initial, (unsigned)view->membership.confirmed,
+									(unsigned)XvtWire_Get16(view->membership.reserved),
+									(unsigned)g_membership.initial);
+	return 1;
 }
 
 int XvtFlightCheckpoint_Validate(const uint8_t* image, size_t size, size_t* prefix, int* tick) {
 	XvtFlightCheckpointView view;
+	XvtFlightDiag_BeginValidation();
 	if (!XvtFlightCheckpoint_Read(image, size, &view))
 		return 0;
 	*prefix = view.prefix;

@@ -963,17 +963,19 @@ static int XvtSnapshot_ValidatePrefix(const uint8_t* image, size_t size,
 	if (network)
 		memcpy(player_timing, timing->players, sizeof player_timing);
 	if (size < XVT_FLIGHT_PLAYERS * sizeof(XvtSnapshotPlayerData))
-		return 0;
+		return XvtFlightDiag_Reject("world of %zu bytes is shorter than the player table", size);
 	const uint8_t* players = image + size - XVT_FLIGHT_PLAYERS * sizeof(XvtSnapshotPlayerData);
 	for (unsigned i = 0; i < XVT_FLIGHT_PLAYERS; ++i) {
 		int slot = (int32_t)XvtWire_Get32(players + i * sizeof(XvtSnapshotPlayerData) +
 										  offsetof(XvtSnapshotPlayerData, objectIndex));
 		if (slot < -1 || slot >= g_regionMainObjectSlotEnd)
-			return 0;
+			return XvtFlightDiag_Reject("player %u: object slot %d of %d", i, slot,
+										g_regionMainObjectSlotEnd);
 		if (network) {
 			const XvtPlayerTimingWire* state = &player_timing[i];
 			if (state->valid && XvtWire_Get16(state->slot) != (unsigned)slot)
-				return 0;
+				return XvtFlightDiag_Reject("player %u: object slot %d, player timing slot %u", i, slot,
+											(unsigned)XvtWire_Get16(state->slot));
 		}
 	}
 	const uint8_t* cursor = image;
@@ -982,7 +984,7 @@ static int XvtSnapshot_ValidatePrefix(const uint8_t* image, size_t size,
 		if (slot >= g_localTransientSlotStart && slot < g_localDebrisSlotEnd)
 			continue;
 		if (!left)
-			return 0;
+			return XvtFlightDiag_Reject("world ends before the type of object slot %d", slot);
 		uint8_t type = *cursor++;
 		--left;
 		XvtReferenceMotionWire reference = { 0 };
@@ -994,11 +996,13 @@ static int XvtSnapshot_ValidatePrefix(const uint8_t* image, size_t size,
 		++row;
 		if (!type) {
 			if (network && (reference.type || integration.type))
-				return 0;
+				return XvtFlightDiag_Reject(
+					"object slot %d is empty: reference type %#x, integration type %#x", slot,
+					(unsigned)reference.type, (unsigned)integration.type);
 			continue;
 		}
 		if (left < sizeof(XvtSnapshotObjectRecord))
-			return 0;
+			return XvtFlightDiag_Reject("world ends inside the record of object slot %d", slot);
 		XvtSnapshotObjectRecord object;
 		memcpy(&object, cursor, sizeof object);
 		cursor += sizeof object;
@@ -1008,38 +1012,50 @@ static int XvtSnapshot_ValidatePrefix(const uint8_t* image, size_t size,
 				 (reference.type != type || XvtWire_Get16(reference.signature) != object.objectSignature)) ||
 				(integration.type && (integration.type != type ||
 									  XvtWire_Get16(integration.signature) != object.objectSignature)))
-				return 0;
+				return XvtFlightDiag_Reject(
+					"object slot %d (type %#x, signature %u): reference type %#x "
+					"signature %u, integration type %#x signature %u",
+					slot, (unsigned)type, (unsigned)object.objectSignature, (unsigned)reference.type,
+					(unsigned)XvtWire_Get16(reference.signature), (unsigned)integration.type,
+					(unsigned)XvtWire_Get16(integration.signature));
 			for (unsigned i = 0; i < XVT_FLIGHT_PLAYERS; ++i) {
 				const XvtPlayerTimingWire* state = &player_timing[i];
 				if (state->valid && XvtWire_Get16(state->slot) == (unsigned)slot &&
 					XvtWire_Get16(state->signature) != object.objectSignature)
-					return 0;
+					return XvtFlightDiag_Reject(
+						"object slot %d (signature %u): player %u timing signature %u", slot,
+						(unsigned)object.objectSignature, i, (unsigned)XvtWire_Get16(state->signature));
 			}
 		}
 		if (object.objectType != type ||
 			!XvtSnapshot_PoolIndex(object.mobj, sizeof(XvtSnapshotMobileObject), g_regionMainObjectSlotEnd))
-			return 0;
+			return XvtFlightDiag_Reject("object slot %d: type %#x, record type %#x, mobile object %#x", slot,
+										(unsigned)type, (unsigned)object.objectType, (unsigned)object.mobj);
 		if (!object.mobj)
 			continue;
 		if (left < sizeof(XvtSnapshotMobileObject))
-			return 0;
+			return XvtFlightDiag_Reject("world ends inside the mobile object of object slot %d", slot);
 		XvtSnapshotMobileObject mobile;
 		memcpy(&mobile, cursor, sizeof mobile);
 		cursor += sizeof mobile;
 		left -= sizeof mobile;
 		if (network && integration.type && integration.state != mobile.state)
-			return 0;
+			return XvtFlightDiag_Reject("object slot %d (type %#x): mobile state %u, integration state %u",
+										slot, (unsigned)type, (unsigned)mobile.state,
+										(unsigned)integration.state);
 		if (!XvtSnapshot_PoolIndex(mobile.pCraft, sizeof(XvtSnapshotCraftData), g_craftDataPoolCapacity) ||
 			!XvtSnapshot_PoolIndex(mobile.pWarheadGuidance, sizeof(WarheadGuidanceState),
 								   g_projectileObjectSlotsTotal) ||
 			!XvtSnapshot_PoolIndex(mobile.pCharData, sizeof(XvtSnapshotMobileObjectCharData),
 								   g_mobileObjectCharDataCount))
-			return 0;
+			return XvtFlightDiag_Reject("object slot %d (type %#x): craft %#x, guidance %#x, character %#x",
+										slot, (unsigned)type, (unsigned)mobile.pCraft,
+										(unsigned)mobile.pWarheadGuidance, (unsigned)mobile.pCharData);
 		size_t extra = (mobile.pCraft ? sizeof(XvtSnapshotCraftData) : 0) +
 					   (mobile.pWarheadGuidance ? sizeof(WarheadGuidanceState) : 0) +
 					   (mobile.pCharData ? sizeof(XvtSnapshotMobileObjectCharData) : 0);
 		if (left < extra)
-			return 0;
+			return XvtFlightDiag_Reject("world ends inside the attached data of object slot %d", slot);
 		cursor += extra;
 		left -= extra;
 	}
@@ -1047,11 +1063,13 @@ static int XvtSnapshot_ValidatePrefix(const uint8_t* image, size_t size,
 	size_t clocks_and_header =
 		sizeof(g_missionElapsedClock) + sizeof(g_missionCountdownClock) + sizeof(MissionHeader);
 	if (left < clocks_and_header)
-		return 0;
+		return XvtFlightDiag_Reject("world has %zu bytes after the objects, too few for the mission header",
+									left);
 	MissionHeader header;
 	memcpy(&header, cursor + sizeof(g_missionElapsedClock) + sizeof(g_missionCountdownClock), sizeof header);
 	if (header.numFlightGroups != g_missionHeader.numFlightGroups)
-		return 0;
+		return XvtFlightDiag_Reject("mission header: %d flight groups, expected %d",
+									(int)header.numFlightGroups, (int)g_missionHeader.numFlightGroups);
 	size_t groups = (sizeof(MissionFgRuntimeStats) + sizeof(MissionFlightGroup)) * header.numFlightGroups;
 	size_t before_ranges = clocks_and_header + groups + sizeof(XvtSnapshotFlightMissionState) +
 						   sizeof(g_flightGlobalCountdownTimers) + sizeof(g_missionFileVersion) +
@@ -1061,7 +1079,8 @@ static int XvtSnapshot_ValidatePrefix(const uint8_t* image, size_t size,
 		sizeof(g_builtinPlanIdByNameIndex) + sizeof(g_gameRandStateB) + sizeof(g_nextObjectSignature) +
 		sizeof(g_laserFireTimestampTrackingEnabled) + XVT_FLIGHT_PLAYERS * sizeof(XvtSnapshotPlayerData);
 	if (left != before_ranges + sizeof(XvtSnapshotWorldRanges) + after_ranges)
-		return 0;
+		return XvtFlightDiag_Reject("world has %zu bytes after the objects, expected %zu", left,
+									before_ranges + sizeof(XvtSnapshotWorldRanges) + after_ranges);
 	XvtSnapshotWorldRanges ranges;
 	memcpy(&ranges, cursor + before_ranges, sizeof ranges);
 	const XvtSnapshotWorldRanges expected = { .craft_capacity = g_craftDataPoolCapacity,
@@ -1084,12 +1103,16 @@ static int XvtSnapshot_ValidatePrefix(const uint8_t* image, size_t size,
 											  .local_end = g_localDebrisSlotEnd,
 											  .main_end = g_regionMainObjectSlotEnd,
 											  .static_count = g_regionStaticObjectSlotCount };
-	return memcmp(&ranges, &expected, sizeof ranges) == 0;
+	if (memcmp(&ranges, &expected, sizeof ranges))
+		return XvtFlightDiag_Reject("object slot ranges differ from the live world");
+	return 1;
 }
 
 static int XvtSnapshot_ReadImage(const uint8_t* image, size_t size, XvtFlightCheckpointView* timing) {
+	XvtFlightDiag_BeginValidation();
 	if (!image || size > XvtSnapshot_CalculateSize())
-		return 0;
+		return XvtFlightDiag_Reject("image of %zu bytes, the largest world state is %zu bytes", size,
+									(size_t)XvtSnapshot_CalculateSize());
 	memset(timing, 0, sizeof *timing);
 	timing->prefix = size;
 	if (XvtFlightTiming_IsNetwork125() && !XvtFlightCheckpoint_Read(image, size, timing))
@@ -1118,6 +1141,7 @@ void XvtSnapshot_Save(void) {
 
 void XvtSnapshot_Restore(void) {
 	if (!XvtSnapshot_Decode(g_worldStateBuffer, g_worldStateSize)) {
+		XvtFlightDiag_LogReject("confirmed world state");
 		XvtFlightDiag_NoteEnd(XVT_FLIGHT_END_SNAPSHOT_RESTORE, (int)g_worldStateSize);
 		g_flightMissionState.missionEndPending = 1;
 	}
@@ -1143,6 +1167,7 @@ void XvtSnapshot_Checksum(int unusedArg0, int unusedArg1) {
 	(void)unusedArg1;
 	if (!XvtSnapshot_ChecksumImage(g_worldStateBuffer, g_worldStateSize, g_worldChecksum,
 								   g_peerChecksumRegionLengths)) {
+		XvtFlightDiag_LogReject("confirmed world state");
 		XvtFlightDiag_NoteEnd(XVT_FLIGHT_END_SNAPSHOT_CHECKSUM, (int)g_worldStateSize);
 		g_flightMissionState.missionEndPending = 1;
 	}
