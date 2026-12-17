@@ -88,6 +88,9 @@ static void XvtFlightTask_ReleaseMission(int quitting) {
 		nullsub_10();
 	if (g_flight.resources) {
 		FeDiskIo_FreeModelResources();
+		/* The task stays active while the music fades, and input still looks up the player's object.
+		   A lost session gets here without missionEndPending, so the freed table must not stay reachable. */
+		XvtFlightLoading_Reset();
 		g_flight.resources = 0;
 	}
 	if (g_flight.missionEntered && !quitting && g_preFlightResolutionMode != g_flightResolutionMode)
