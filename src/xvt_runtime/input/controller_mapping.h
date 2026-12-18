@@ -14,6 +14,9 @@ int XvtControllerMapping_Axis(XvtInputAxis axis);
 uint16_t XvtControllerMapping_Modifiers(void);
 uint16_t XvtControllerMapping_ReadKey(void);
 void XvtControllerMapping_ReleaseCommands(void);
+const AeronControllerSnapshot* XvtControllerMapping_Resolve(const XvtControllerModel* model,
+															const AeronInputSnapshot* input,
+															uint32_t preferred);
 uint16_t XvtControllerMapping_ThrottlePosition(int16_t raw, AeronControllerKind kind, int source,
 											   bool invert);
 bool XvtControllerMapping_ThrottleSample(uint16_t* position, uint32_t* generation);
@@ -21,4 +24,5 @@ int XvtControllerMapping_Present(void);
 int XvtControllerMapping_MenuAxis(XvtInputAxis axis);
 uint8_t XvtControllerMapping_MenuButtons(void);
 uint8_t XvtControllerMapping_MenuHat(void);
+void XvtControllerMapping_ReportAction(XvtInputAction action, int pressed);
 #endif

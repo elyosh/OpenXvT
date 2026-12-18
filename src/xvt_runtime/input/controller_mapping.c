@@ -91,9 +91,38 @@ static void XvtControllerMapping_Dispatch(XvtInputAction action, bool pressed) {
 	XvtControllerMapping_DispatchAction(action, pressed);
 }
 
+void XvtControllerMapping_ReportAction(XvtInputAction action, int pressed) {
+	if (action <= XVT_INPUT_ACTION_NONE || action >= XVT_INPUT_ACTION_COUNT)
+
+		return;
+	XvtControllerMapping_Dispatch(action, pressed != 0);
+}
+
+const AeronControllerSnapshot* XvtControllerMapping_Resolve(const XvtControllerModel* model,
+															const AeronInputSnapshot* input,
+															uint32_t preferred) {
+	const AeronControllerSnapshot* best = NULL;
+	if (!input)
+
+		return NULL;
+	for (int i = 0; i < AERON_CONTROLLER_MAX; ++i) {
+		const AeronControllerSnapshot* d = &input->controllers[i];
+		if (!d->connected || strcmp(model->guid, d->guid) || d->kind != model->kind)
+			continue;
+		if (d->instance_id == preferred)
+
+			return d;
+		if (!best || d->instance_id < best->instance_id)
+			best = d;
+	}
+
+	return best;
+}
+
 /* The model of a connected device, or -1. */
 static int XvtControllerMapping_DeviceModel(const AeronControllerSnapshot* device) {
 	int model = XvtControllerOptions_FindModel(&g_controller.options, device->guid);
+
 	return model >= 0 && g_controller.options.models[model].kind == device->kind ? model : -1;
 }
 
